@@ -226,6 +226,9 @@ class AccountPool:
         self._lock = threading.RLock()
         self._accounts: dict[str, Account] = {}
         self._stamp: tuple[int, int] | None = None
+        # (账号, 型号) -> 免费额度恢复时间。只是省钱优化的旁路状态：
+        # 不落盘、不进 to_public，重启后最多多撞一次 422。
+        self._free_dead: dict[tuple[str, str], float] = {}
         self.load_warning = ""
         self._load()
         if not self._accounts:
@@ -494,6 +497,29 @@ class AccountPool:
             elif exc is not None:
                 acc.mark_fail(exc)
             self._save()
+
+    # -- 免费额度旁路状态（按 号×型号，仅内存）
+    def mark_free_dead(self, account_id: str, model: str) -> None:
+        with self._lock:
+            self._free_dead[(account_id, model)] = _now() + max(0, settings.free_quota_ttl)
+
+    def free_dead(self, account_id: str, model: str) -> bool:
+        with self._lock:
+            exp = self._free_dead.get((account_id, model))
+            if exp is None:
+                return False
+            if exp > _now():
+                return True
+            self._free_dead.pop((account_id, model), None)
+            return False
+
+    def free_dead_summary(self) -> list[dict[str, Any]]:
+        now = _now()
+        with self._lock:
+            return [
+                {"account_id": aid, "model": model, "retry_in": max(0, int(exp - now))}
+                for (aid, model), exp in self._free_dead.items() if exp > now
+            ]
 
     # -- 自检
     def probe(self, account_id: str) -> dict[str, Any]:

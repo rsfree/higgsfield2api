@@ -15,6 +15,9 @@ CODE_INTERNAL = "InternalServiceError"
 CODE_UNAVAILABLE = "NoAvailableService"
 CODE_SENSITIVE = "OutputVideoSensitiveContentDetected"
 CODE_ARTIFACT_MISSING = "ArtifactMissing"
+# 免费额度耗尽不是调用方参数错，别塞进 InvalidParameter：客户端会去改 prompt，
+# 而真正该做的是「换付费额度」或「等额度重置」。
+CODE_QUOTA = "QuotaExhausted.FreeGenerationNotAvailable"
 
 
 class ApiError(Exception):
@@ -74,3 +77,14 @@ def is_upstream_401(exc: "ApiError") -> bool:
     混为一谈会让一次网络抖动把所有号一起判死。
     """
     return exc.code == CODE_AUTH and int((exc.upstream or {}).get("http") or 0) == 401
+
+
+def is_free_quota_exhausted(exc: "ApiError") -> bool:
+    """上游说「这个号的 magi_2 免费次数用完了」。
+
+    与 429 限流区分：限流换个号还有机会，免费额度耗尽只对当前 (号, 型号) 成立，
+    换号可能还有额度，但更常见的是同一个号降级到付费额度继续用。
+    判据看 upstream.body 的 error_type —— 上游把这件事放在 detail 里，HTTP 都是 422。
+    """
+    body = str((exc.upstream or {}).get("body") or "")
+    return "free_generation_not_available" in body or "No free generations left" in body

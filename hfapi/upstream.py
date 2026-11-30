@@ -22,9 +22,11 @@ from .errors import (
     CODE_AUTH,
     CODE_INTERNAL,
     CODE_INVALID,
+    CODE_QUOTA,
     CODE_RATE_LIMIT,
     CODE_UNAVAILABLE,
     ApiError,
+    is_free_quota_exhausted,
     is_upstream_401,
 )
 from .pool import AccountPool, pool as default_pool
@@ -38,6 +40,10 @@ def _retriable(exc: ApiError) -> bool:
     """
     if is_upstream_401(exc):
         return True
+    if exc.code == CODE_QUOTA:
+        # 免费额度耗尽不当限流：换号重试只会把每个号的免费额度都撞一遍，
+        # 而真正的解法是降级到付费额度（由 create 内层处理）。
+        return False
     if exc.http_status == 429:
         return True
     return exc.code == CODE_UNAVAILABLE and exc.http_status == 503
@@ -47,6 +53,16 @@ def _retriable(exc: ApiError) -> bool:
 def _anonymous() -> Session:
     """查询用的匿名会话：`GET /jobs/{id}` 不需要登录，号池为空时也能查任务。"""
     return Session({})
+
+
+def _with_free(body: dict[str, Any], use_free: bool) -> dict[str, Any]:
+    """上游缺省 use_free_gens=false，所以「不用免费」= 直接不带这个键。"""
+    out = dict(body)
+    if use_free:
+        out["use_free_gens"] = True
+    else:
+        out.pop("use_free_gens", None)
+    return out
 
 
 class Upstream:
@@ -60,14 +76,26 @@ class Upstream:
         *,
         dry_run: bool = True,
         exclude: frozenset[str] = frozenset(),
-    ) -> tuple[dict[str, Any], str | None]:
-        """返回 `(上游响应, 使用的账号 id)`。
+    ) -> tuple[dict[str, Any], str | None, dict[str, Any]]:
+        """返回 `(上游响应, 使用的账号 id, 计费元信息)`。
 
-        失败时会自动换号重试，但只对 `_RETRIABLE` 里的情况——见模块文档。
+        元信息：`{"billing": "free"|"paid", "degraded": bool}`。
+        `degraded=True` = 本来想用免费额度，上游明确说用完了，已自动切到付费额度重发。
+
+        免费额度不是硬约束：额度用完还硬带 `use_free_gens=true` 会让整条链路恒 422
+        （2026-11-30 线上就是这样：counter 归零后所有建任务全部 400）。
+        422 表示上游**没有受理**，所以摘掉标志重发不会变成两个计费任务。
+
+        失败时会自动换号重试，但只对「上游明确没受理」的情况——见模块文档。
         """
         url = f"{settings.gateway}/jobs/v2/{UPSTREAM_JOB_TYPE}"
+        wanted_free = bool(body.get("use_free_gens"))
         if dry_run:
-            return {"dry_run": True, "url": url, "body": body}, None
+            return (
+                {"dry_run": True, "url": url, "body": body},
+                None,
+                {"billing": "free" if wanted_free else "paid", "degraded": False},
+            )
 
         tried = set(exclude)
         last: ApiError | None = None
@@ -81,30 +109,47 @@ class Upstream:
                     break
                 raise
 
-            try:
-                r = acc.session.request("POST", url, json_body=body)
-            except Exception as exc:  # noqa: BLE001 网络层
-                err = ApiError(
-                    CODE_INTERNAL,
-                    f"上游网络异常，任务可能已提交，**不要自动重试**：{type(exc).__name__}: {exc}",
-                    502,
-                    upstream={"stage": "create", "unknown_outcome": True},
-                )
-                self.pool.release(acc, ok=False, exc=err)
-                raise err from exc
+            # 该号该型号刚撞过免费额度 → 直接走付费，省掉一次 422 往返
+            use_free = wanted_free and not self.pool.free_dead(acc.id, UPSTREAM_JOB_TYPE)
+            degraded = False
 
-            try:
-                data = self._parse(r, stage="create")
-            except ApiError as exc:
-                self.pool.release(acc, ok=False, exc=exc)
-                if not _retriable(exc):
-                    raise
-                tried.add(acc.id)
-                last = exc
-                continue
+            while True:
+                payload = _with_free(body, use_free)
+                try:
+                    r = acc.session.request("POST", url, json_body=payload)
+                except Exception as exc:  # noqa: BLE001 网络层
+                    err = ApiError(
+                        CODE_INTERNAL,
+                        f"上游网络异常，任务可能已提交，**不要自动重试**：{type(exc).__name__}: {exc}",
+                        502,
+                        upstream={"stage": "create", "unknown_outcome": True},
+                    )
+                    self.pool.release(acc, ok=False, exc=err)
+                    raise err from exc
 
-            self.pool.release(acc, ok=True)
-            return data, acc.id
+                try:
+                    data = self._parse(r, stage="create")
+                except ApiError as exc:
+                    if use_free and is_free_quota_exhausted(exc):
+                        # 同号降级，不换号：换号只是把别的号的免费额度再赌一遍，
+                        # 而计费归属会漂到另一个号上。422 未受理，重发安全。
+                        self.pool.mark_free_dead(acc.id, UPSTREAM_JOB_TYPE)
+                        use_free = False
+                        degraded = True
+                        continue
+
+                    self.pool.release(acc, ok=False, exc=exc)
+                    if not _retriable(exc):
+                        raise
+                    tried.add(acc.id)
+                    last = exc
+                    break
+
+                self.pool.release(acc, ok=True)
+                return data, acc.id, {
+                    "billing": "free" if use_free else "paid",
+                    "degraded": degraded,
+                }
 
         raise last or ApiError(CODE_UNAVAILABLE, "号池里没有可用账号", 503)
 
@@ -134,6 +179,15 @@ class Upstream:
                 upstream={"stage": stage, "http": 429, "body": text[:200]},
             )
         if r.status_code in (400, 422):
+            # 免费额度耗尽是「余额」问题，不是「参数」问题。混成 400 InvalidParameter
+            # 会让调用方去改 prompt —— 改什么都没有用。
+            if "free_generation_not_available" in text or "No free generations left" in text:
+                raise ApiError(
+                    CODE_QUOTA,
+                    f"免费额度已用尽：{text[:200]}",
+                    429,
+                    upstream={"stage": stage, "http": r.status_code, "body": text[:400]},
+                )
             raise ApiError(
                 CODE_INVALID,
                 f"上游拒绝参数：{text}",

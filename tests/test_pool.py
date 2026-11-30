@@ -45,9 +45,11 @@ class FakeSession:
     def __init__(self, script=None) -> None:
         self.script = list(script or [])
         self.calls: list[tuple[str, str]] = []
+        self.bodies: list[dict | None] = []
 
     def request(self, method, url, json_body=None, authed=True, timeout=None):
         self.calls.append((method, url))
+        self.bodies.append(json_body)
         if not self.script:
             return Resp(200, data={"id": "js-default", "jobs": [{"id": "job-default"}]})
         item = self.script.pop(0)
@@ -226,7 +228,7 @@ def test_create_retries_on_401(mkpool) -> None:
     bad = _attach(pool, COOKIES_A, [Resp(401)])
     good = _attach(pool, COOKIES_B, [Resp(200, data={"id": "js-1", "jobs": [{"id": "job-1"}]})])
 
-    data, acc_id = Upstream(pool).create({"params": {}}, dry_run=False)
+    data, acc_id, _meta = Upstream(pool).create({"params": {}}, dry_run=False)
     assert data["id"] == "js-1"
     assert acc_id == good.id
     assert bad.fail_count == 1, "401 的号必须被记一次失败"
@@ -285,10 +287,55 @@ def test_create_tries_each_account_at_most_once(mkpool) -> None:
 def test_dry_run_touches_no_account(mkpool) -> None:
     pool = mkpool()
     a = _attach(pool, COOKIES_A)
-    data, acc_id = Upstream(pool).create({"params": {}}, dry_run=True)
+    data, acc_id, _meta = Upstream(pool).create({"params": {}}, dry_run=True)
     assert data["dry_run"] is True
     assert acc_id is None
     assert a._session.calls == []
+
+
+def test_free_quota_exhausted_degrades_to_paid_same_account(mkpool) -> None:
+    """免费额度归零是常态，不能因此把建任务打死。
+
+    真实事故（2026-11-30）：magi_2 免费 counter 归零后，所有 POST 都回
+    400 InvalidParameter —— 报错说参数错，其实改 prompt 一点用都没有。
+    """
+    pool = mkpool()
+    a = _attach(pool, COOKIES_A, [
+        Resp(422, data={"detail": {"error_type": "free_generation_not_available",
+                                   "message": "No free generations left for magi_2"}}),
+        Resp(200, data={"id": "ws-1", "job_sets": [{"id": "js-paid"}]}),
+    ])
+    b = _attach(pool, COOKIES_B, [Resp(200, data={"id": "ws-1", "job_sets": [{"id": "js-b"}]})])
+
+    data, acc_id, meta = Upstream(pool).create({"params": {}, "use_free_gens": True}, dry_run=False)
+
+    assert data["job_sets"][0]["id"] == "js-paid"
+    assert acc_id == a.id, "降级必须同号，不能把计费漂到别的号上"
+    assert meta == {"billing": "paid", "degraded": True}
+    assert b._session.calls == [], "有额度就用，没有就付费，不该拿别的号去赌免费"
+
+    first, second = a._session.bodies
+    assert first.get("use_free_gens") is True
+    assert "use_free_gens" not in second, "降级靠摘掉标志，不是改成 false"
+
+
+def test_free_quota_exhausted_marks_account_and_skips_422_next_time(mkpool) -> None:
+    """撞过一次之后，同号同型号直接走付费，不再每次多付一个 422 往返。"""
+    pool = mkpool()
+    a = _attach(pool, COOKIES_A, [
+        Resp(422, data={"detail": {"error_type": "free_generation_not_available"}}),
+        Resp(200, data={"id": "ws-1", "job_sets": [{"id": "js-1"}]}),
+        Resp(200, data={"id": "ws-1", "job_sets": [{"id": "js-2"}]}),
+    ])
+
+    Upstream(pool).create({"params": {}, "use_free_gens": True}, dry_run=False)
+    assert len(a._session.calls) == 2
+    assert pool.free_dead(a.id, "magi_2") is True
+
+    _data, _acc, meta2 = Upstream(pool).create({"params": {}, "use_free_gens": True}, dry_run=False)
+    assert len(a._session.calls) == 3, "第二次只发一次请求"
+    assert a._session.bodies[2].get("use_free_gens") is None
+    assert meta2 == {"billing": "paid", "degraded": False}
 
 
 def test_get_job_uses_bound_account(mkpool) -> None:

@@ -63,6 +63,9 @@ class Settings:
     # ---- 计费红线 ----
     allow_billing: bool = _bool("ALLOW_BILLING", False)
     use_free_gens: bool = _bool("USE_FREE_GENS", True)
+    # 免费额度撞光后，多少秒内不再带 use_free_gens（直接走付费），避免每次多一次 422 往返。
+    # 到期后自动再试一次免费，额度重置了就能自己回到免费路径。
+    free_quota_ttl: int = _int("FREE_QUOTA_TTL", 600)
     max_duration: int = _int("MAX_DURATION", 5)          # 单任务最长秒数，防止误烧额度
     max_batch: int = _int("MAX_BATCH", 1)                # 单任务并发条数
     max_credits_per_task: int = _int("MAX_CREDITS_PER_TASK", 10)

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import time
 import uuid
 from typing import Any
@@ -166,7 +167,7 @@ async def create_task(
     # 提交期失败会直接抛 ApiError（没有 id，改参数重试是有意义的）；
     # 网络超时绝不重发：{id} 是唯一幂等键，重发就是两个计费任务。
     # create 内部会按号池换号重试（仅限「上游明确没受理」的失败），返回用了哪个号
-    data, acc_id = await asyncio.to_thread(upstream.create, body_out, dry_run=False)
+    data, acc_id, meta = await asyncio.to_thread(upstream.create, body_out, dry_run=False)
 
     # 上游建任务只回 `{id: <workspace_id>, job_sets: [{id: <job_set_id>}, …]}`。
     # 顶层 id 是**工作区** id（同一账号恒定），拿它当任务 id 会让所有任务撞成一个。
@@ -195,6 +196,8 @@ async def create_task(
         "resolution": params["resolution"],
         "ratio": params["aspect_ratio"],
         "batch_size": params["batch_size"],
+        # free / paid 会随 payload 落库，查任务时能看出这条到底花没花钱
+        "billing": meta.get("billing", "paid"),
     }
     store.put(task, job_id=str(job_id), job_set_id=str(job_set_id) if job_set_id else None,
               callback_url=req.callback_url, account_id=acc_id)
@@ -208,8 +211,12 @@ async def create_task(
         _bg.add(t)
         t.add_done_callback(_bg.discard)
 
-    # 方舟原生契约：创建只回 id，HTTP 200，不含 status / content
-    return JSONResponse(status_code=200, content={"id": str(job_id)})
+    # 方舟原生契约：创建只回 id，HTTP 200，不含 status / content。
+    # 计费模式放响应头，不改 body 形状；降级必须显式可见，不能静默扣钱。
+    headers = {"X-Billing-Mode": str(meta.get("billing", "paid"))}
+    if meta.get("degraded"):
+        headers["X-Free-Quota"] = "exhausted"
+    return JSONResponse(status_code=200, content={"id": str(job_id)}, headers=headers)
 
 
 @app.post("/admin/dry-run")
@@ -220,6 +227,22 @@ async def admin_dry_run(body: dict[str, Any]) -> dict[str, Any]:
 
 
 # --------------------------------------------------------------------------- 查询
+
+def _billing_from_row(row: dict[str, Any] | None) -> str | None:
+    """建任务时的计费模式存在台账 payload 里，查询时回填。
+
+    上游响应里没有这个概念，只有我们知道这条走的是免费额度还是付费额度。
+    不回填的话，同一条任务建的时候说 paid、查的时候字段消失，等于账目对不上。
+    """
+    raw = (row or {}).get("payload")
+    if not raw:
+        return None
+    try:
+        val = json.loads(raw).get("billing")
+    except Exception:  # noqa: BLE001 老行/坏行不该让查询 500
+        return None
+    return val if val in ("free", "paid") else None
+
 
 @app.get("/tasks/{task_id}")
 async def get_task(task_id: str) -> dict[str, Any]:
@@ -236,6 +259,9 @@ async def get_task(task_id: str) -> dict[str, Any]:
             if row:
                 task = job_to_task({"id": task_id, "status": "expired"},
                                    model_echo=model_echo, submitted_at=submitted)
+                billing = _billing_from_row(row)
+                if billing:
+                    task["billing"] = billing
                 store.put(task, callback_url=row.get("callback_url"))
                 return task
             raise
@@ -247,6 +273,9 @@ async def get_task(task_id: str) -> dict[str, Any]:
         job_level_id = job.get("id")
 
     task = task_from_job(task_id, job, model_echo=model_echo, submitted_at=submitted)
+    billing = _billing_from_row(row)
+    if billing:
+        task["billing"] = billing
     store.put(task, job_id=str(job_level_id) if job_level_id else None,
               job_set_id=task["job_set_id"], account_id=acc_id,
               callback_url=(row or {}).get("callback_url"))
@@ -275,11 +304,16 @@ async def _poll_and_callback(task_id: str, model_echo: str, submitted: int, call
     """回调不是唯一来源，轮询兜底；两边共用 job_to_task 同一个序列化函数。"""
     deadline = time.time() + settings.execution_expires_after
     last_status = ""
+    # billing 只存在于台账 payload；这里每次 put 都会整段覆盖 payload，
+    # 不回填就会在第一次状态刷新时把「这条花了钱还是用了免费额度」冲掉。
+    billing = _billing_from_row(store.get(task_id))
     async with httpx.AsyncClient(timeout=20) as client:
         while time.time() < deadline:
             try:
                 job = await asyncio.to_thread(upstream.get_job, task_id, account_id)
                 task = task_from_job(task_id, job, model_echo=model_echo, submitted_at=submitted)
+                if billing:
+                    task["billing"] = billing
             except ApiError:
                 await asyncio.sleep(settings.poll_interval * 2)
                 continue

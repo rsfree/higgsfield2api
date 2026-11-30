@@ -52,6 +52,9 @@ client ──canonical──▶ POST /contents/generations/tasks
                         │是
                         ▼
               POST fnf-api-gw/fnf/jobs/v2/magi_2   {params:{…}, use_free_gens:true}
+                        │ 422 free_generation_not_available
+                        │   └─▶ 摘掉 use_free_gens 同号重发（422 未受理，重发安全）
+                        │       响应头 X-Billing-Mode: paid / X-Free-Quota: exhausted
                         │ 200 + {id}  ← 只等于受理
                         ▼
                    sqlite 台账（job_id / job_set_id / submitted_at）

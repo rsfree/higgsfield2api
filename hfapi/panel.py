@@ -334,6 +334,7 @@ async def state() -> dict[str, Any]:
             "expires_after": settings.execution_expires_after,
         },
         "pool": pool.summary(),
+        "free_quota_dead": pool.free_dead_summary(),
         "accounts": [a.to_public() for a in pool.list()],
         "tasks": tasks,
         "counts": {s: sum(1 for t in tasks if t.get("status") == s)
