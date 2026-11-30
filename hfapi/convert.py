@@ -324,6 +324,28 @@ def _media_type(role: str) -> str:
     return "audio"
 
 
+def task_from_job(
+    task_id: str,
+    job: dict[str, Any],
+    *,
+    model_echo: str,
+    submitted_at: int,
+    now: int | None = None,
+) -> dict[str, Any]:
+    """上游查询结果 -> 对外任务对象，**id 强制回写调用方拿到的那个**。
+
+    上游 `/jobs?ids=` 返回的是 job 级对象，`id` 是 job id；而我们对外发的是 job_set id
+    （创建时只有 job_set id 可拿）。两者混用会让调用方拿 A 查 B —— 更糟的是
+    `store.put` 以 `task["id"]` 为主键，会凭空多出一条台账。
+    """
+    if isinstance(job.get("jobs"), list) and job["jobs"]:
+        job = job["jobs"][0]
+    task = job_to_task(job, model_echo=model_echo, submitted_at=submitted_at, now=now)
+    task["id"] = task_id
+    task["job_set_id"] = str(job.get("job_set_id") or task_id)
+    return task
+
+
 def wrap_body(params: dict[str, Any], use_free_gens: bool) -> dict[str, Any]:
     """上游创建体的外层信封。前端所有 jobs/v2 调用都是 `{params: ...}`。"""
     body: dict[str, Any] = {"params": params}

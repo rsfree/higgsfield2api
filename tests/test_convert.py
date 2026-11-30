@@ -187,3 +187,22 @@ def test_expired_is_local_judgement():
     task = job_to_task({"id": "j1", "status": "queued", "created_at": 1000},
                        model_echo="magi_2", submitted_at=1000, now=1000 + 10, expires_after=5)
     assert task["status"] == "expired"
+
+
+def test_task_id_is_echoed_not_upstream_job_id():
+    """对外 id 必须是创建时发出去的那个（job_set id）。
+
+    真实事故（2026-11-30）：创建返回 job_set id，查询返回 job 级 id，
+    直接透传后 GET /tasks/<job_set_id> 回 {id: <job_id>}，
+    且 store.put 以 id 为主键 → 一条任务变两条台账。
+    """
+    from hfapi.convert import task_from_job
+
+    job = {"jobs": [{"id": "job-level-9", "status": "completed",
+                     "results": {"raw": {"url": "https://cdn/x.mp4"}}}]}
+    t = task_from_job("jobset-1", job, model_echo="magi_2", submitted_at=1)
+
+    assert t["id"] == "jobset-1"
+    assert t["job_set_id"] == "jobset-1"
+    assert t["status"] == "succeeded"
+    assert t["content"]["video_url"] == "https://cdn/x.mp4"

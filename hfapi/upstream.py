@@ -17,7 +17,7 @@ from functools import lru_cache
 from typing import Any
 
 from .config import settings
-from .convert import UPSTREAM_JOB_TYPE, job_to_task
+from .convert import UPSTREAM_JOB_TYPE, task_from_job
 from .errors import (
     CODE_AUTH,
     CODE_INTERNAL,
@@ -197,10 +197,5 @@ class Upstream:
 def snapshot(upstream: Upstream, job_id: str, *, model_echo: str, submitted_at: int,
              account_id: str | None = None) -> dict[str, Any]:
     job = upstream.get_job(job_id, account_id)
-    if "jobs" in job and isinstance(job["jobs"], list) and job["jobs"]:
-        job = job["jobs"][0]
-    task = job_to_task(job, model_echo=model_echo, submitted_at=submitted_at, now=int(time.time()))
-    # 对外 id 必须是我们发出去的那个（job_set id）。上游 job 对象里的 id 是 job 级 id，
-    # 两套 id 混用会让调用方拿 A 查 B。
-    task["id"] = job_id
-    return task
+    return task_from_job(job_id, job, model_echo=model_echo, submitted_at=submitted_at,
+                         now=int(time.time()))

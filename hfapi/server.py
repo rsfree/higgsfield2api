@@ -26,7 +26,8 @@ from fastapi import FastAPI, Header, Request as HttpRequest
 from fastapi.responses import JSONResponse
 
 from .config import settings
-from .convert import TERMINAL, build_params, job_to_task, parse_request, preview, wrap_body
+from .convert import (TERMINAL, build_params, job_to_task, parse_request, preview,
+                      task_from_job, wrap_body)
 from .errors import (
     CODE_AUTH,
     CODE_BILLING_OFF,
@@ -241,13 +242,14 @@ async def get_task(task_id: str) -> dict[str, Any]:
         raise
 
     if isinstance(job.get("jobs"), list) and job["jobs"]:
-        merged = dict(job["jobs"][0])
-        merged.setdefault("id", job_id)
-        merged.setdefault("job_set_id", job.get("id"))
-        job = merged
+        job_level_id = job["jobs"][0].get("id")
+    else:
+        job_level_id = job.get("id")
 
-    task = job_to_task(job, model_echo=model_echo, submitted_at=submitted)
-    store.put(task, callback_url=(row or {}).get("callback_url"))
+    task = task_from_job(task_id, job, model_echo=model_echo, submitted_at=submitted)
+    store.put(task, job_id=str(job_level_id) if job_level_id else None,
+              job_set_id=task["job_set_id"], account_id=acc_id,
+              callback_url=(row or {}).get("callback_url"))
     return task
 
 
@@ -277,9 +279,7 @@ async def _poll_and_callback(task_id: str, model_echo: str, submitted: int, call
         while time.time() < deadline:
             try:
                 job = await asyncio.to_thread(upstream.get_job, task_id, account_id)
-                if isinstance(job.get("jobs"), list) and job["jobs"]:
-                    job = job["jobs"][0]
-                task = job_to_task(job, model_echo=model_echo, submitted_at=submitted)
+                task = task_from_job(task_id, job, model_echo=model_echo, submitted_at=submitted)
             except ApiError:
                 await asyncio.sleep(settings.poll_interval * 2)
                 continue
