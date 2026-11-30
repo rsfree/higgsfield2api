@@ -28,6 +28,12 @@
 | 要求 | 说明 |
 |---|---|
 | 出站 443 可达 | `curl -sI https://fnf-api-gw.higgsfield.ai/fnf/jobs?size=1` 不能超时 |
+
+> **注：写接口另有一道 DataDome**（不是 Cloudflare）。`POST /jobs/v2/magi_2` 不带
+> `x-datadome-clientid` 一律 403 `geo.captcha-delivery.com`，读接口不受影响。
+> 取值在浏览器里拿：登录 higgsfield.ai → F12 → Network → 任一 `fnf-api-gw` 请求 →
+> 复制请求头 `x-datadome-clientid`，写进 `.env` 的 `HF_EXTRA_HEADERS`。
+> 实测（2026-11-30）该值**与出口 IP 无关**，带 3/3 过盾、不带 3/3 被挑战；失效时重建即可。
 | 出口 IP 不被 Cloudflare 拦 | 返回 `403` + HTML (`Just a moment`) = 该 IP 被判风险；本服务用 `curl_cffi impersonate=chrome`，多数机房 IP 可过 |
 | 出口 IP 稳定 | 会话 cookie 与 IP 绑定较弱，但频繁跳变会触发风控 |
 | DNS 可用 | 容器内解析 `higgsfield.ai`；如内网需自建 DNS，则给 compose 加 `dns:` |
@@ -291,7 +297,9 @@ sed -i 's/^TAG=.*/TAG=sha-<旧sha7>/' .env && docker compose up -d
 | 建任务 502 `不要自动重试` | 网络异常，上游可能已受理 | **不要重发**。用 `/tasks` 核对台账，别为了确认多烧一次额度 |
 | 号池里 N 个号但 `usable` 一直是 0 | 全在同一出口 IP 上被风控 | 见 §1；减少并发号数，或分散出口 |
 | 建任务 400 `上游拒绝参数` | 前端发版改了字段 | 看 `error.upstream.body`，改 `hfapi/convert.py: build_params` |
-| 任务一直 `running` | 上游真慢 / 上游 404 | `curl 上游 /jobs/<id>`；超过 `EXECUTION_EXPIRES_AFTER` 会判 `expired` |
+| 建任务 502 `上游意外状态 403` + `geo.captcha-delivery.com` | **DataDome 挑战**（不是 Cloudflare） | `HF_EXTRA_HEADERS` 里补 `x-datadome-clientid`（浏览器头，见 §1 注） |
+| 建任务 502 `上游意外状态 422` + `width: Field required` | 上游 `params` 要宽高 | 已在 `RATIO_SIZES` 里推导；自建分支别绕过 `build_params` |
+| 任务一直 `running` 且日志「上游查不到任务」 | 查询路径/ID 错 | 正确是 `GET /jobs?ids=<job_set_id>` 且带 JWT；`/jobs/{id}` 恒 404 |
 | 502 且日志 `curl: (35)` | 出站 TLS 被拦 | 检查节点出口策略；必要时给容器加 `HTTPS_PROXY` |
 | nginx 502 | 端口未监听 | `ss -ltnp | grep 39420`；确认 compose 已起 |
 

@@ -99,11 +99,33 @@ def test_t2v_payload_shape():
             "resolution": "1080p",
             "duration": 4,
             "aspect_ratio": "16:9",
+            # 上游必填，缺了 422 "width Field required"（实测 2026-11-30）
+            "width": 1920,
+            "height": 1080,
             "batch_size": 1,
             "medias": [],
         },
         "use_free_gens": True,
     }
+
+
+def test_auto_ratio_is_coerced_not_rejected():
+    """上游 aspect_ratio 是 Literal，`auto` 会 422。必须收敛成具体比例 + 给出警告。"""
+    from hfapi.convert import DEFAULT_RATIO, RATIO_SIZES
+
+    req = _req()
+    req.ratio = "auto"
+    params = build_params(req)
+    assert params["aspect_ratio"] == DEFAULT_RATIO
+    assert (params["width"], params["height"]) == RATIO_SIZES[DEFAULT_RATIO]
+
+
+def test_every_upstream_ratio_has_a_size():
+    from hfapi.convert import RATIO_SIZES, UPSTREAM_RATIOS
+
+    assert set(RATIO_SIZES) == set(UPSTREAM_RATIOS)
+    for ratio, (w, h) in RATIO_SIZES.items():
+        assert isinstance(w, int) and isinstance(h, int) and w > 0 and h > 0, ratio
 
 
 def test_keyframes_payload_roles():

@@ -167,12 +167,18 @@ async def create_task(
     # create 内部会按号池换号重试（仅限「上游明确没受理」的失败），返回用了哪个号
     data, acc_id = await asyncio.to_thread(upstream.create, body_out, dry_run=False)
 
-    job_set_id = data.get("id") or data.get("job_set_id")
+    # 上游建任务只回 `{id: <workspace_id>, job_sets: [{id: <job_set_id>}, …]}`。
+    # 顶层 id 是**工作区** id（同一账号恒定），拿它当任务 id 会让所有任务撞成一个。
+    job_sets = data.get("job_sets") if isinstance(data.get("job_sets"), list) else []
+    job_set_id = None
+    if job_sets and isinstance(job_sets[0], dict):
+        job_set_id = job_sets[0].get("id")
+    job_set_id = job_set_id or data.get("job_set_id") or data.get("id")
     jobs = data.get("jobs") if isinstance(data.get("jobs"), list) else []
     job_id = None
     if jobs and isinstance(jobs[0], dict):
         job_id = jobs[0].get("id")
-    job_id = job_id or data.get("job_id") or job_set_id
+    job_id = job_id or job_set_id
     if not job_id:
         raise ApiError(CODE_INTERNAL, f"上游受理但没给任务 id：{str(data)[:300]}", 502)
 

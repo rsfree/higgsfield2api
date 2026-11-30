@@ -1,8 +1,8 @@
 """上游客户端：fnf-api-gw /jobs/v2/magi_2 的创建与查询（多账号版）。
 
 计费红线：`create()` 是唯一会花钱的调用，只有 `ALLOW_BILLING=1` 且显式 dry_run=False 时才会走到这里。
-`get_job()` 是只读，实测 `GET /jobs/{id}` 不校验 JWT（随机 UUID 返回 404 "Job not found"），
-所以轮询不受 token 60 秒寿命影响。
+`get_job()` 只读，但**要 JWT**：`GET /jobs?ids=<job_set_id>` 匿名是 401，
+`GET /jobs/{id}` 压根不存在（恒 404，2026-11-30 用真实任务验证）。所以轮询同样依赖会话刷新。
 
 **重试边界**（号池最关键的一条）：
   可重试 = 上游明确拒绝了这次请求，任务肯定没建 —— 401（会话失效）、429（限流）、
@@ -166,19 +166,26 @@ class Upstream:
         return acc.session if acc else _anonymous()
 
     def get_job(self, job_id: str, account_id: str | None = None) -> dict[str, Any]:
-        """单任务查询走 /jobs/{id}（实测匿名可读）。只有它 404 时才回退 /job-sets/{id}，
-        回退路径要求鉴权，401/403 一律当作「查不到」，不能让轮询因为 token 过期而失败。"""
+        """单任务查询。
+
+        实测（2026-11-30，真实 job_set）：
+          - `GET /jobs/{id}` **恒 404**，job id 和 job_set id 都一样 —— 这条路径根本不存在；
+          - `GET /jobs?ids={job_set_id}` 正确，**必须带 JWT**，返回 `{"jobs":[{status, results}]}`；
+          - `GET /job-sets/{id}` 也要 JWT（匿名 401），作为兜底。
+        所以调用方必须传的是 **job_set_id**，且查询同样依赖会话刷新。
+        """
         sess = self._session_for(account_id)
-        r = sess.request("GET", f"{settings.gateway}/jobs/{job_id}", authed=False)
+        r = sess.request("GET", f"{settings.gateway}/jobs?ids={job_id}", authed=True)
         if r.status_code == 200:
             try:
-                return r.json()
+                data = r.json()
             except Exception as exc:
                 raise ApiError(CODE_INTERNAL, "上游返回非 JSON", 502) from exc
-        if r.status_code != 404:
-            self._parse(r, stage="get")
+            if isinstance(data, dict) and isinstance(data.get("jobs"), list) and data["jobs"]:
+                return data
+            raise ApiError("NotFound", f"上游查不到任务 {job_id}", 404)
 
-        r2 = sess.request("GET", f"{settings.gateway}/job-sets/{job_id}", authed=False)
+        r2 = sess.request("GET", f"{settings.gateway}/job-sets/{job_id}", authed=True)
         if r2.status_code == 200:
             try:
                 return r2.json()
@@ -192,4 +199,8 @@ def snapshot(upstream: Upstream, job_id: str, *, model_echo: str, submitted_at: 
     job = upstream.get_job(job_id, account_id)
     if "jobs" in job and isinstance(job["jobs"], list) and job["jobs"]:
         job = job["jobs"][0]
-    return job_to_task(job, model_echo=model_echo, submitted_at=submitted_at, now=int(time.time()))
+    task = job_to_task(job, model_echo=model_echo, submitted_at=submitted_at, now=int(time.time()))
+    # 对外 id 必须是我们发出去的那个（job_set id）。上游 job 对象里的 id 是 job 级 id，
+    # 两套 id 混用会让调用方拿 A 查 B。
+    task["id"] = job_id
+    return task

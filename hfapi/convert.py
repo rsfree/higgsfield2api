@@ -23,6 +23,20 @@ from .errors import (
 RATIOS = ["auto", "21:9", "16:9", "4:3", "1:1", "3:4", "9:16"]
 RESOLUTIONS = ["1080p"]          # 前端校验原文：MAGI-2 renders only 1080p
 DURATION_MIN, DURATION_MAX = 4, 30
+
+# 上游只接受这 6 个字面量，`auto` 会被 pydantic 打回 literal_error（实测 2026-11-30）。
+UPSTREAM_RATIOS = ("21:9", "16:9", "4:3", "1:1", "3:4", "9:16")
+DEFAULT_RATIO = "16:9"
+# 上游 job 的必填字段是 width/height（缺了 422 "Field required"），不是只有 resolution。
+# 这 6 组尺寸已逐个用「越界时长当金丝雀」验证过，只报 duration 错，尺寸本身被接受。
+RATIO_SIZES: dict[str, tuple[int, int]] = {
+    "16:9": (1920, 1080),
+    "9:16": (1080, 1920),
+    "4:3": (1440, 1080),
+    "3:4": (1080, 1440),
+    "1:1": (1080, 1080),
+    "21:9": (2560, 1080),
+}
 MAX_IMAGES, MAX_VIDEOS, MAX_AUDIOS = 10, 5, 5
 
 MODEL_ALIASES = {
@@ -185,6 +199,8 @@ def parse_request(body: Any) -> Request:
         if ratio not in RATIOS:
             raise ApiError(CODE_INVALID, f"ratio 取值必须是 {RATIOS} 或 adaptive，收到 {ratio!r}", 400, param="ratio")
     req.ratio = ratio
+    if ratio in (None, "auto"):
+        req.warnings.append(f"ratio={ratio or '未指定'} 上游只接受具体比例，已按 {DEFAULT_RATIO} 下发")
 
     # batch
     bs = body.get("batch_size", body.get("n", 1))
@@ -280,11 +296,17 @@ def _check_scene(req: Request) -> None:
 
 def build_params(req: Request) -> dict[str, Any]:
     """canonical -> 上游 params。默认值不主动下发，只发调用方明确要的东西 + 成本护栏。"""
+    # 上游 aspect_ratio 是 Literal，`auto` 会 422；这里统一收敛成具体比例，
+    # 再用同一份比例推出必填的 width/height（两者必须自洽，否则画面被拉伸）。
+    ratio = req.ratio if req.ratio in RATIO_SIZES else DEFAULT_RATIO
+    width, height = RATIO_SIZES[ratio]
     params: dict[str, Any] = {
         "prompt": req.prompt,
         "resolution": req.resolution or "1080p",
         "duration": req.duration if req.duration is not None else settings.max_duration,
-        "aspect_ratio": req.ratio or "auto",
+        "aspect_ratio": ratio,
+        "width": width,
+        "height": height,
         "batch_size": req.batch_size,
         "medias": [
             {"role": m.role, "data": {"id": m.asset_id, "type": _media_type(m.role)}}

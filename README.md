@@ -190,7 +190,7 @@ cookie + 独立的 JWT 缓存 + 独立的 curl_cffi 客户端，号与号之间�
 | `video_url` / `audio_url` | `video` / `audio` | A（各 ≤5） |
 | `duration` 4–30 | `duration` | A；越界 400，不静默取默认 |
 | `resolution` | **仅 1080p** | 传 720p → **400**（静默升档会改账单） |
-| `ratio` | `aspect_ratio` | A；`adaptive`→`auto` |
+| `ratio` | `aspect_ratio` + `width`/`height` | A；上游是 **Literal 六选一**，`auto`/`adaptive` 收敛为 16:9 并回 warning；`width/height` 由比例推导（上游必填） |
 | `batch_size` | `batch_size` | A，但受 `MAX_BATCH` 硬上限 |
 | `seed` `frames` `watermark` `draft` `tools` `priority` `service_tier` `output_format` `camera_fixed` | 无 | **C：400 UnsupportedParameter** |
 | `generate_audio:false` | 无开关 | C：400 |
@@ -199,11 +199,29 @@ cookie + 独立的 JWT 缓存 + 独立的 curl_cffi 客户端，号与号之间�
 
 ---
 
+## 七之二、上游写/读契约（2026-11-30 实测，拿真任务取的证）
+
+| 事实 | 证据 | 本服务的处置 |
+|---|---|---|
+| **建任务必须带 `x-datadome-clientid`** | A/B 各 3 轮：带 → 422（已过盾，仅参数错）/ 不带 → 403 `geo.captcha-delivery.com` | 走 `HF_EXTRA_HEADERS`，缺了必然 403 |
+| `POST /jobs/v2/magi_2` 的 `params` **必须有 `width`/`height`** | 只给 `resolution` → 422 `width: Field required` | `RATIO_SIZES` 由比例推导，1080p 基准 |
+| `aspect_ratio` 是 Literal（`21:9 16:9 4:3 1:1 3:4 9:16`） | 传 `auto` → 422 `literal_error` | `auto`/`adaptive` 一律收敛 16:9 + warning |
+| 创建响应顶层 `id` 是**工作区 id**，任务 id 在 `job_sets[0].id` | 响应 `id` 恒等于 JWT 里的 `workspace_id` | 用 `job_sets[0].id` 当对外任务 id |
+| `GET /jobs/{id}` **恒 404**（job id / job_set id 都一样） | 两条 404 `Job not found` | 不再走这条路 |
+| 正确查询是 `GET /jobs?ids=<job_set_id>`，**必须带 JWT** | 匿名 401，鉴权 200 且返回 `jobs[0].status/results` | 走绑定账号的会话，同号查询 |
+| `GET /job-sets/{id}` 也要 JWT | 匿名 401 | 仅作兜底 |
+
+> 这三类错误（缺盾头、缺宽高、错 id）任一存在，网关都会「受理失败」或「查不到任务」——
+> 与调用方参数无关，是上游契约本身的问题。
+
+---
+
 ## 八、已知偏差与未取证（别当成承诺）
 
 1. **`usage` 缺席**：上游不返回 token 计量，本服务不编造。有 `credits_cost` 时才写 `usage.credits_cost`。
 2. **`content.last_frame_url`**：上游只给缩略图时不做假承诺，该字段可能缺。
-3. **创建响应结构未实测**：`{id}`（单个 job）与 `{id, jobs:[…]}`（job set）两种形状都兼容，取第一个可用 id。
+3. **创建响应结构已实测**（2026-11-30）：`{id: <workspace_id>, job_sets: [{id: <job_set_id>}]}`，
+   对外 id 取 `job_sets[0].id`；`{id, jobs:[…]}` 形态仍兼容。
 4. **素材上传未实现**：上传是三步（申请票据 → PUT 预签名 → `POST /media/{id}/upload` 确认），票据端点未取证，
    所以本版只支持 `asset://<id>`（素材 ID 可从网页生成记录的 URL 里拿）。
 5. **取消端点**：`DELETE /tasks/{id}` 返回 501，不伪造成功。

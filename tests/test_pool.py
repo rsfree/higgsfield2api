@@ -292,14 +292,20 @@ def test_dry_run_touches_no_account(mkpool) -> None:
 
 
 def test_get_job_uses_bound_account(mkpool) -> None:
+    """查询必须带 JWT 走 /jobs?ids=<job_set_id>，且只用建任务那个号。
+
+    实测：`GET /jobs/{id}` 恒 404（job / job_set id 都一样），
+    匿名 `GET /job-sets/{id}` 是 401 —— 老实现两条路都走不通。
+    """
     pool = mkpool()
     a = _attach(pool, COOKIES_A, [Resp(404)])
-    b = _attach(pool, COOKIES_B, [Resp(200, data={"id": "job-9", "status": "completed"}),
-                                  Resp(200, data={"id": "job-9"})])
+    b = _attach(pool, COOKIES_B, [Resp(200, data={"jobs": [{"id": "job-9", "status": "completed"}]})])
 
     job = Upstream(pool).get_job("job-9", b.id)
-    assert job["id"] == "job-9"
+    assert job["jobs"][0]["id"] == "job-9"
     assert len(b._session.calls) == 1
+    assert b._session.calls[0][0] == "GET"
+    assert b._session.calls[0][1].endswith("/jobs?ids=job-9")
     assert a._session.calls == []
 
 
