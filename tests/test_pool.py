@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from hfapi.config import settings
-from hfapi.errors import CODE_AUTH, CODE_INVALID, ApiError
+from hfapi.errors import CODE_AUTH, CODE_INVALID, CODE_PLAN, ApiError
 from hfapi.pool import AccountPool, Account
 from hfapi.upstream import Upstream
 
@@ -498,3 +498,52 @@ def test_hot_reload_merges_and_keeps_runtime_state(tmp_path: Path) -> None:
     bump += 10 ** 6
     os.utime(path, ns=(bump, bump))
     assert pool.list() == []
+
+
+def test_plan_required_is_403_not_502(mkpool) -> None:
+    """账号没订阅 = 账号门槛，不是「上游挂了」。
+
+    真实线上（2026-11-30）：免费额度 0 后降级付费，上游回 403
+    {"error_type":"job_minimum_basic_plan_required"}，我们对外报 502
+    InternalServiceError —— 调用方会以为重试就好，其实怎么试都不行。
+    """
+    pool = mkpool()
+    _attach(pool, COOKIES_A, [Resp(403, data={"detail": {"error_type": "job_minimum_basic_plan_required"}})])
+
+    with pytest.raises(ApiError) as ei:
+        Upstream(pool).create({"params": {}, "use_free_gens": False}, dry_run=False)
+
+    assert ei.value.code == CODE_PLAN
+    assert ei.value.http_status == 403
+    assert "Basic" in ei.value.message
+
+
+def test_plan_required_tries_another_account(mkpool) -> None:
+    """403 是账号级的，上游确实没受理 —— 换个买了套餐的号是安全的。"""
+    pool = mkpool()
+    _attach(pool, COOKIES_A, [Resp(403, data={"detail": {"error_type": "job_minimum_basic_plan_required"}})])
+    good = _attach(pool, COOKIES_B, [Resp(200, data={"id": "ws", "job_sets": [{"id": "js-good"}]})])
+
+    data, acc_id, _meta = Upstream(pool).create({"params": {}, "use_free_gens": False}, dry_run=False)
+    assert data["job_sets"][0]["id"] == "js-good"
+    assert acc_id == good.id
+
+
+def test_free_exhausted_then_plan_required_says_plan(mkpool) -> None:
+    """完整线上链路：免费 0 → 降级 → 无套餐 403。
+
+    最终对外必须是「缺套餐」，而不是「免费额度用尽」——
+    后者会让人一直等额度重置，其实永远等不到能用的那天。
+    """
+    pool = mkpool()
+    a = _attach(pool, COOKIES_A, [
+        Resp(422, data={"detail": {"error_type": "free_generation_not_available"}}),
+        Resp(403, data={"detail": {"error_type": "job_minimum_basic_plan_required"}}),
+    ])
+
+    with pytest.raises(ApiError) as ei:
+        Upstream(pool).create({"params": {}, "use_free_gens": True}, dry_run=False)
+
+    assert ei.value.code == CODE_PLAN
+    assert len(a._session.calls) == 2, "先试免费，再试付费，各一次"
+    assert pool.free_dead(a.id, "magi_2") is True

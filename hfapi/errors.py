@@ -18,6 +18,9 @@ CODE_ARTIFACT_MISSING = "ArtifactMissing"
 # 免费额度耗尽不是调用方参数错，别塞进 InvalidParameter：客户端会去改 prompt，
 # 而真正该做的是「换付费额度」或「等额度重置」。
 CODE_QUOTA = "QuotaExhausted.FreeGenerationNotAvailable"
+# 账号没有 Basic 及以上订阅：免费额度用完后，付费额度也打不开。
+# 这是账号级门槛，跟请求参数、跟我们的代码都无关。
+CODE_PLAN = "Forbidden.MinimumBasicPlanRequired"
 
 
 class ApiError(Exception):

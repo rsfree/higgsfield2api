@@ -22,6 +22,7 @@ from .errors import (
     CODE_AUTH,
     CODE_INTERNAL,
     CODE_INVALID,
+    CODE_PLAN,
     CODE_QUOTA,
     CODE_RATE_LIMIT,
     CODE_UNAVAILABLE,
@@ -44,6 +45,9 @@ def _retriable(exc: ApiError) -> bool:
         # 免费额度耗尽不当限流：换号重试只会把每个号的免费额度都撞一遍，
         # 而真正的解法是降级到付费额度（由 create 内层处理）。
         return False
+    if exc.code == CODE_PLAN:
+        # 账号级门槛，但上游确实没受理 —— 换一个买了套餐的号就能成，重发安全。
+        return True
     if exc.http_status == 429:
         return True
     return exc.code == CODE_UNAVAILABLE and exc.http_status == 503
@@ -157,14 +161,23 @@ class Upstream:
         text = (r.text or "")[:800]
         ctype = r.headers.get("content-type", "")
 
-        if r.status_code == 403 and "html" in ctype:
-            raise ApiError(
-                CODE_UNAVAILABLE,
-                "被 Cloudflare 拦截（需要 cf_clearance，或指纹不匹配）。重新导出 cookie，"
-                "并确认 HF_IMPERSONATE=chrome",
-                503,
-                upstream={"stage": stage, "http": 403, "body": text[:200]},
-            )
+        if r.status_code == 403:
+            if "job_minimum_basic_plan_required" in text:
+                raise ApiError(
+                    CODE_PLAN,
+                    "该账号没有 Basic 及以上套餐（job_minimum_basic_plan_required）："
+                    "免费额度用完后，付费额度也需要 Basic 订阅才能打开。换一个有额度的号，或升级套餐。",
+                    403,
+                    upstream={"stage": stage, "http": 403, "body": text[:400]},
+                )
+            if "html" in ctype:
+                raise ApiError(
+                    CODE_UNAVAILABLE,
+                    "被 Cloudflare 拦截（需要 cf_clearance，或指纹不匹配）。重新导出 cookie，"
+                    "并确认 HF_IMPERSONATE=chrome",
+                    503,
+                    upstream={"stage": stage, "http": 403, "body": text[:200]},
+                )
         if r.status_code == 401:
             # 对外是 502：调用方的 token 没错，是我们池子里的 cookie 过期了
             raise ApiError(
